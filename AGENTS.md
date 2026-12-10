@@ -30,6 +30,8 @@ pytest -q                                                 # all tests, offline, 
 python -c "from app.checks import run_checks; import json; print(json.dumps(run_checks('example.com')['summary']))"  # live smoke test
 ```
 
+Deployment: `render.yaml` is a Render Blueprint, and every push to `main` auto-deploys. If you change the start command, dependencies or Python version, update it too and keep it to one worker, because the cache and rate limits live in process memory.
+
 Always run `pytest -q` after a change. For changes to check logic, also run a live smoke test against a few real domains, e.g. `google.com`, `cloudflare.com`, `ietf.org` and a non-existent domain.
 
 ## Architecture: request flow
@@ -153,7 +155,7 @@ A check that raises an exception doesn't crash the report. The runner turns it i
 - Look the mail server IPs up on DNS blocklists (DNSBL).
 - Compare against previous runs (history).
 - Use a shared cache and rate limiter such as Redis for multi-worker deployments.
-- Add a Dockerfile and CI workflow.
+- Add a Dockerfile and a CI workflow that runs the tests.
 
 ## Security rules (must follow)
 

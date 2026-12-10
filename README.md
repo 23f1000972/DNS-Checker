@@ -43,6 +43,22 @@ Configuration (environment variables):
 
 [SECURITY.md](SECURITY.md) lists every security-related setting.
 
+## Deploy (Render)
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/23f1000972/DNS-Checker)
+
+The repo includes a Render Blueprint, [render.yaml](render.yaml). To set it up:
+
+1. In the Render dashboard choose **New → Blueprint**, pick this repository and click **Apply** (or use the button above).
+2. Render builds with `pip install -r requirements.txt`, starts uvicorn on `$PORT` and health-checks `/healthz`.
+3. Every push to `main` redeploys automatically.
+
+Notes:
+
+- The free plan sleeps when idle, so the first request after a pause is slow.
+- Some hosts, including Render's free plan, may block outbound port 25. SMTP checks then show as `info` ("could not connect"), not `fail`. To skip them entirely, set `DNSCHECK_SMTP_TESTS=0` under the service's **Environment** settings.
+- Change other `DNSCHECK_*` settings there too; each change triggers a redeploy.
+
 ## What is checked
 
 | Category | Checks | Main references |

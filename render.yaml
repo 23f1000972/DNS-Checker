@@ -1,0 +1,19 @@
+# Render Blueprint: https://render.com/docs/blueprint-spec
+# Connect this repo in Render (New → Blueprint); every push to main redeploys.
+services:
+  - type: web
+    name: dns-checker
+    runtime: python
+    plan: free
+    branch: main
+    autoDeploy: true
+    buildCommand: pip install -r requirements.txt
+    # One worker: cache and rate limits live in process memory.
+    # Trusting all forwarded headers is safe only because Render's proxy is the sole way in.
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips='*'
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: DNSCHECK_HSTS
+        value: "1"

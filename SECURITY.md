@@ -105,6 +105,10 @@ These limits are kept in memory per process. If you run several workers, each ha
 7. **Keep dependencies patched.** Pin exact versions (for example with `pip-compile`) and run `pip-audit -r requirements.txt` in CI.
 8. Monitor the `dnschecker` logger for `check … failed` and `checks timed out` messages.
 
+### Render
+
+[render.yaml](render.yaml) starts uvicorn with `--forwarded-allow-ips='*'`. That trusts every `X-Forwarded-For` header, which is acceptable only because Render's proxy is the sole way to reach the service and terminates TLS. Don't copy this flag to a server that is reachable directly. Even if a client managed to spoof its IP, the global rate limit and the concurrency cap still apply. Render doesn't provide an egress firewall on the free plan, so the code guard (`netguard`) is the only SSRF protection there.
+
 ## Tests
 
 `tests/test_security.py` contains offline regression tests for each protection above:
