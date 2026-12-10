@@ -8,6 +8,8 @@ import dns.flags
 import dns.rcode
 import dns.rdatatype
 
+from .limits import MAX_NS
+from .netguard import is_allowed_target
 from .resolver import Delegation, DNSClient, find_delegation, name_text
 
 # A name outside of any zone a typical authoritative server hosts; used to detect open resolvers.
@@ -40,6 +42,7 @@ class Context:
     delegation: Delegation
     ns: dict[str, NSInfo] = field(default_factory=dict)
     child_ns_names: list[str] = field(default_factory=list)
+    truncated_ns: list[str] = field(default_factory=list)
 
     @property
     def parent_ns_names(self) -> list[str]:
@@ -71,7 +74,12 @@ def _probe_nameserver(client: DNSClient, domain: str, name: str, glue: dict[str,
         info.error = "no IPv4 address" if info.ipv6 else "name does not resolve"
         return info
 
-    ip = info.ipv4[0]
+    allowed = [ip for ip in info.ipv4 if is_allowed_target(ip)]
+    if not allowed:
+        # Never send packets to loopback/private/metadata addresses named by the zone (SSRF).
+        info.error = "not queried: address is not publicly routable"
+        return info
+    ip = allowed[0]
     info.queried_ip = ip
     soa = client.query(domain, "SOA", ip)
     if soa.response is None:
@@ -121,6 +129,9 @@ def build_context(domain: str, client: DNSClient | None = None) -> Context:
     child = client.lookup(domain, "NS")
     names = {name_text(r.target) for r in child.records}
     candidates = sorted(set(delegation.ns_names) | names)
+    if len(candidates) > MAX_NS:  # bound the work an attacker-controlled NS set can cause
+        ctx.truncated_ns = candidates[MAX_NS:]
+        candidates = candidates[:MAX_NS]
     with ThreadPoolExecutor(max_workers=8) as pool:
         infos = list(pool.map(lambda n: _probe_nameserver(client, domain, n, delegation.glue), candidates))
     ctx.ns = {i.name: i for i in infos}
@@ -130,7 +141,8 @@ def build_context(domain: str, client: DNSClient | None = None) -> Context:
             names.update(i.ns_set)
     ctx.child_ns_names = sorted(names)
     # Probe any NS names only known from the child side that we missed.
-    missing = [n for n in ctx.child_ns_names if n not in ctx.ns]
+    missing = [n for n in ctx.child_ns_names if n not in ctx.ns and n not in ctx.truncated_ns]
+    missing = missing[: max(0, MAX_NS - len(ctx.ns))]
     for n in missing:
         ctx.ns[n] = _probe_nameserver(client, domain, n, delegation.glue)
     return ctx

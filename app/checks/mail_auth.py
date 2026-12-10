@@ -5,11 +5,15 @@ import base64
 import fnmatch
 import ipaddress
 import re
+import http.client
+import socket
 import ssl
-import urllib.request
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 from ..context import Context
+from ..limits import HTTP_DEADLINE, HTTP_MAX_BYTES, MAX_DMARC_RUA, MAX_SPF_RECORDS
+from ..netguard import is_allowed_target
 from ..models import FAIL, INFO, PASS, WARN, CheckResult
 from ..references import refs
 from ..resolver import DNSClient, Lookup
@@ -43,28 +47,41 @@ _SPF_MOD = re.compile(r"^([a-z][a-z0-9_.-]*)=(.*)$", re.I)
 LOOKUP_MECHS = {"include", "a", "mx", "ptr", "exists"}
 
 
-def spf_lookups(c: DNSClient, record: str, domain: str, depth: int = 0, seen: set | None = None) -> dict:
-    """Count DNS-querying terms recursively (RFC 7208 §4.6.4)."""
+def spf_lookups(c: DNSClient, record: str, domain: str, depth: int = 0, seen: set | None = None,
+                budget: dict | None = None) -> dict:
+    """Count DNS-querying terms recursively (RFC 7208 §4.6.4).
+
+    The include tree is attacker-controlled, so evaluation stops as soon as the RFC limit
+    is exceeded (the result is a permerror anyway) or MAX_SPF_RECORDS have been fetched.
+    """
     seen = seen if seen is not None else set()
+    budget = budget if budget is not None else {"total": 0, "fetched": 0, "stopped": False}
     res = {"count": 0, "void": 0, "errors": [], "tree": []}
     if depth > 10:
         res["errors"].append("include/redirect nesting too deep (loop?)")
         return res
-    terms = record.split()[1:]
-    for term in terms:
+    for term in record.split()[1:]:
+        if budget["stopped"]:
+            break
         m = _SPF_MECH.match(term)
         target = None
         if m:
             mech = m.group(2).lower()
             if mech in LOOKUP_MECHS:
                 res["count"] += 1
+                budget["total"] += 1
             if mech == "include":
                 target = m.group(3)
         else:
             mm = _SPF_MOD.match(term)
             if mm and mm.group(1).lower() == "redirect":
                 res["count"] += 1
+                budget["total"] += 1
                 target = mm.group(2)
+        if budget["total"] > 10 or budget["fetched"] >= MAX_SPF_RECORDS:
+            budget["stopped"] = True
+            res["errors"].append("evaluation stopped: lookup limit exceeded (receivers return permerror)")
+            break
         if not target or "%" in target:
             continue
         target = target.lower().rstrip(".")
@@ -72,6 +89,7 @@ def spf_lookups(c: DNSClient, record: str, domain: str, depth: int = 0, seen: se
             res["errors"].append(f"loop detected via {target}")
             continue
         seen.add(target)
+        budget["fetched"] += 1
         recs, lk = _records(c, target, "v=spf1")
         recs = [r for r in recs if r.lower() == "v=spf1" or r.lower().startswith("v=spf1 ")]
         if lk.status in ("NXDOMAIN", "NODATA") or (lk.status == "NOERROR" and not lk.records):
@@ -79,7 +97,7 @@ def spf_lookups(c: DNSClient, record: str, domain: str, depth: int = 0, seen: se
         if len(recs) != 1:
             res["errors"].append(f"{target}: {'no SPF record' if not recs else 'multiple SPF records'} (permerror)")
             continue
-        sub = spf_lookups(c, recs[0], target, depth + 1, seen)
+        sub = spf_lookups(c, recs[0], target, depth + 1, seen, budget)
         res["count"] += sub["count"]
         res["void"] += sub["void"]
         res["errors"] += sub["errors"]
@@ -172,7 +190,7 @@ def check_spf(ctx: Context, null_mx: bool) -> list[CheckResult]:
 
     lk = spf_lookups(c, rec, ctx.domain, seen={ctx.domain})
     det = [f"Total DNS-querying terms: {lk['count']} (limit 10)", f"Void lookups: {lk['void']} (limit 2)"] + lk["tree"]
-    if lk["count"] > 10 or lk["void"] > 2:
+    if lk["count"] > 10 or lk["void"] > 2 or any(e.startswith("evaluation stopped") for e in lk["errors"]):
         out.append(CheckResult(
             "spf-lookups", "SPF DNS lookup limit", FAIL,
             "The SPF record exceeds the DNS lookup limits – receivers return permerror.", det + lk["errors"],
@@ -249,8 +267,11 @@ def check_dmarc(ctx: Context) -> list[CheckResult]:
                                recommendation=f"Add 'rua=mailto:dmarc@{ctx.domain}' (or a DMARC reporting service).",
                                references=R("rfc7489-record")))
     else:
-        addrs = [a.strip() for a in rua.split(",")]
+        addrs = [a.strip() for a in rua.split(",") if a.strip()]
         unauth = []
+        if len(addrs) > MAX_DMARC_RUA:
+            unauth.append(f"{len(addrs)} report destinations listed; only the first {MAX_DMARC_RUA} were verified")
+            addrs = addrs[:MAX_DMARC_RUA]
         for a in addrs:
             m = re.match(r"mailto:[^@]+@([^!\s]+)", a, re.I)
             if not m:
@@ -330,16 +351,69 @@ def check_dkim(ctx: Context) -> list[CheckResult]:
 
 
 # ------------------------------------------------------- MTA-STS / TLS-RPT / BIMI
-def fetch_mta_sts_policy(domain: str, timeout: float = 6) -> tuple[str | None, str | None]:
-    url = f"https://mta-sts.{domain}/.well-known/mta-sts.txt"
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection to a pre-vetted IP, verifying the certificate against `host`.
+
+    Connecting to the IP we already checked (instead of letting the library resolve the
+    name again) prevents DNS-rebinding tricks that would swap in an internal address.
+    """
+
+    def __init__(self, host: str, ip: str, timeout: float):
+        super().__init__(host, 443, timeout=timeout, context=ssl.create_default_context())
+        self._ip = ip
+
+    def connect(self):
+        sock = socket.create_connection((self._ip, 443), self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+def fetch_mta_sts_policy(client: DNSClient, domain: str) -> tuple[str | None, str | None]:
+    """Fetch https://mta-sts.<domain>/.well-known/mta-sts.txt safely.
+
+    * only connects to publicly routable addresses (netguard);
+    * never follows redirects (RFC 8461 §3.3 forbids it, and redirects are an SSRF vector);
+    * caps the body size and the total time spent, so a slow server can't pin a thread.
+    """
+    host = f"mta-sts.{domain}"
+    v4, v6 = client.addresses(host)
+    if not v4 and not v6:
+        return None, f"{host} does not resolve"
+    ips = [ip for ip in v4 + v6 if is_allowed_target(ip)]
+    if not ips:
+        return None, f"{host} resolves only to non-public addresses (not fetched)"
+    deadline = time.monotonic() + HTTP_DEADLINE
+    conn = _PinnedHTTPSConnection(host, ips[0], timeout=min(5.0, HTTP_DEADLINE))
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "dns-checker"})
-        with urllib.request.urlopen(req, timeout=timeout, context=ssl.create_default_context()) as r:
-            if r.status != 200:
-                return None, f"HTTP {r.status}"
-            return r.read(65536).decode("utf-8", errors="replace"), None
-    except Exception as exc:
-        return None, f"{type(exc).__name__}: {getattr(exc, 'reason', exc)}"
+        conn.request("GET", "/.well-known/mta-sts.txt",
+                     headers={"Host": host, "User-Agent": "dns-checker", "Accept": "text/plain"})
+        resp = conn.getresponse()
+        if 300 <= resp.status < 400:
+            return None, f"HTTP {resp.status} redirect (redirects are not allowed for MTA-STS policies)"
+        if resp.status != 200:
+            return None, f"HTTP {resp.status}"
+        ctype = (resp.getheader("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "text/plain":
+            return None, f"unexpected Content-Type '{ctype[:60]}' (must be text/plain)"
+        body = b""
+        while len(body) < HTTP_MAX_BYTES:
+            if time.monotonic() > deadline:
+                return None, "timed out while reading the policy"
+            chunk = resp.read(min(4096, HTTP_MAX_BYTES - len(body)))
+            if not chunk:
+                break
+            body += chunk
+        return body.decode("utf-8", errors="replace"), None
+    except ssl.SSLCertVerificationError as exc:
+        return None, f"TLS certificate error: {exc.verify_message or 'verification failed'}"
+    except (socket.timeout, TimeoutError):
+        return None, "connection timed out"
+    except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+        return None, f"connection failed ({type(exc).__name__})"
+    finally:
+        conn.close()
+
+
+MTA_STS_FIELDS = ("version", "mode", "mx", "max_age")
 
 
 def check_mta_sts(ctx: Context, mx_hosts: list[str]) -> list[CheckResult]:
@@ -354,7 +428,7 @@ def check_mta_sts(ctx: Context, mx_hosts: list[str]) -> list[CheckResult]:
                            f"https://mta-sts.{ctx.domain}/.well-known/mta-sts.txt.",
             references=refs("rfc8461")))
     else:
-        policy, err = fetch_mta_sts_policy(ctx.domain)
+        policy, err = fetch_mta_sts_policy(c, ctx.domain)
         if policy is None:
             out.append(CheckResult(
                 "mta-sts", "MTA-STS", FAIL, "An MTA-STS TXT record exists but the policy file could not be fetched.",
@@ -366,7 +440,10 @@ def check_mta_sts(ctx: Context, mx_hosts: list[str]) -> list[CheckResult]:
             for line in policy.splitlines():
                 if ":" in line:
                     k, v = line.split(":", 1)
-                    fields.setdefault(k.strip().lower(), []).append(v.strip())
+                    k = k.strip().lower()
+                    if k in MTA_STS_FIELDS:  # never echo arbitrary fetched content into the report
+                        fields.setdefault(k, []).append(v.strip()[:100])
+            fields = {k: v[:20] for k, v in fields.items()}
             mode = (fields.get("mode") or [""])[0].lower()
             patterns = fields.get("mx", [])
             uncovered = [h for h in mx_hosts if not any(fnmatch.fnmatch(h, p.lower()) for p in patterns)]

@@ -5,14 +5,16 @@ import ipaddress
 from concurrent.futures import ThreadPoolExecutor
 
 from ..context import Context
+from ..limits import MAX_MX
 from ..models import FAIL, INFO, PASS, WARN, CheckResult
 from ..references import refs
 from ..resolver import is_public_ip, name_text
 
 
 def get_mx(ctx: Context) -> tuple[list[tuple[int, str]], str]:
+    """MX records sorted by preference, capped at MAX_MX (the record set is attacker-controlled)."""
     lk = ctx.client.lookup(ctx.domain, "MX")
-    return sorted((r.preference, name_text(r.exchange)) for r in lk.records), lk.status
+    return sorted((r.preference, name_text(r.exchange)) for r in lk.records)[:MAX_MX], lk.status
 
 
 def is_null_mx(mx: list[tuple[int, str]]) -> bool:
@@ -51,6 +53,14 @@ def run(ctx: Context) -> list[CheckResult]:
         return out
 
     hosts = [h for _, h in mx]
+    total = len(c.lookup(ctx.domain, "MX").records)
+    if total > len(mx):
+        out.append(CheckResult(
+            "mx-truncated", "MX records tested", INFO,
+            f"{total} MX records are published; only the {len(mx)} most preferred were tested.",
+            recommendation="Very large MX sets are unusual; consider trimming unused entries.",
+            references=refs("rfc5321-mx"),
+        ))
     with ThreadPoolExecutor(max_workers=8) as pool:
         addrs = dict(zip(hosts, pool.map(c.addresses, hosts)))
         cnames = dict(zip(hosts, pool.map(lambda h: c.lookup(h, "CNAME").ok, hosts)))

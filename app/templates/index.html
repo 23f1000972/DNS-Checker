@@ -5,13 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DNS Checker – DNS &amp; mail server health report</title>
   <meta name="description" content="Check the health and configuration of a domain's DNS and mail servers, with recommendations and RFC references.">
-  <script>
-    // Apply the saved theme before first paint to avoid a flash of the wrong theme.
-    try {
-      const t = localStorage.getItem("theme");
-      if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
-    } catch (e) {}
-  </script>
+  <script src="/static/theme-init.js"></script>
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>

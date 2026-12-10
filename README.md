@@ -15,12 +15,13 @@ Every result is **pass / warning / fail / info** and comes with an explanation. 
 
 ```bash
 pip install -r requirements.txt
-uvicorn app.main:app --reload        # http://localhost:8000
+DNSCHECK_DOCS=1 uvicorn app.main:app --reload   # development only – http://localhost:8000
 ```
 
 - Web UI: `http://localhost:8000/`. Shareable report links have the form `http://localhost:8000/report/example.com`.
 - JSON API: `GET /api/check?domain=example.com`. Add `&refresh=true` to bypass the 5-minute cache.
-- Interactive API docs: `http://localhost:8000/docs`
+- Interactive API docs: `http://localhost:8000/docs` (only when `DNSCHECK_DOCS=1`)
+- **Deploying publicly?** Read [SECURITY.md](SECURITY.md) first: it has the production command, proxy settings and an egress-firewall checklist.
 
 Run the tests:
 
@@ -35,6 +36,12 @@ Configuration (environment variables):
 |---|---|---|
 | `DNSCHECK_CACHE_TTL` | `300` | Seconds a report is cached per domain |
 | `DNSCHECK_RATE_LIMIT` | `10` | Fresh (uncached) checks allowed per client IP per minute |
+| `DNSCHECK_GLOBAL_RATE` | `60` | Fresh checks per minute across all clients |
+| `DNSCHECK_MAX_CONCURRENT` | `4` | Checks running at once (extra requests get 503) |
+| `DNSCHECK_DOCS` | `0` | Set to `1` to serve `/docs` and `/openapi.json` |
+| `DNSCHECK_SMTP_TESTS` / `DNSCHECK_RELAY_TEST` | `1` | Set to `0` to turn off live SMTP tests or only the open-relay test |
+
+[SECURITY.md](SECURITY.md) lists every security-related setting.
 
 ## What is checked
 
@@ -64,6 +71,10 @@ app/
   templates/, static/   UI (vanilla HTML/CSS/JS, no build step)
 tests/             pytest suite using an in-memory fake DNS client
 ```
+
+## Working on this with AI assistants
+
+See [AGENTS.md](AGENTS.md) for architecture, conventions and how to add checks. `CLAUDE.md`, `GEMINI.md` and `.github/copilot-instructions.md` point to it, so Claude Code, Gemini CLI, GitHub Copilot, Codex and Cursor pick it up automatically.
 
 ## Notes
 

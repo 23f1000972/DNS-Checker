@@ -17,6 +17,14 @@ def run(ctx: Context) -> list[CheckResult]:
     infos = [ctx.ns[n] for n in ctx.all_ns_names if n in ctx.ns]
     names = [i.name for i in infos]
 
+    if ctx.truncated_ns:
+        out.append(CheckResult(
+            "ns-truncated", "Nameservers tested", INFO,
+            f"Only the first {len(infos)} nameservers were tested; {len(ctx.truncated_ns)} more were skipped.",
+            ctx.truncated_ns[:20],
+            "Very large NS sets are unusual – 2 to 6 nameservers is typical.", refs("rfc2182-count"),
+        ))
+
     # Count
     n = len(ctx.all_ns_names)
     if n < 2:

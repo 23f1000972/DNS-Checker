@@ -8,6 +8,7 @@ import dns.name
 import dns.rdatatype
 
 from ..context import Context
+from ..limits import MAX_DNSSEC_RRS
 from ..models import FAIL, INFO, PASS, WARN, CheckResult
 from ..references import refs
 
@@ -61,6 +62,20 @@ def check_dnssec(ctx: Context) -> list[CheckResult]:
             R("rfc4034"))]
 
     out: list[CheckResult] = []
+    # KeyTrap guard (CVE-2023-50387): many keys/signatures – or colliding key tags – make
+    # validation cost explode. Real zones have a handful; refuse to validate beyond the cap.
+    tags = [dns.dnssec.key_id(k) for k in dnskey]
+    if len(dnskey) > MAX_DNSSEC_RRS or len(ds) > MAX_DNSSEC_RRS or (sig is not None and len(sig) > MAX_DNSSEC_RRS) \
+            or len(tags) != len(set(tags)):
+        return [CheckResult(
+            "dnssec-limits", "DNSSEC", WARN,
+            "The zone publishes an unusually large or ambiguous DNSKEY/RRSIG set; validation was skipped.",
+            [f"{len(dnskey)} DNSKEY, {len(ds)} DS, {len(sig) if sig is not None else 0} RRSIG over DNSKEY",
+             "Duplicate key tags present" if len(tags) != len(set(tags)) else "No duplicate key tags"],
+            f"Publish only the keys in use (typically 2–4). Validating resolvers may refuse zones with many keys "
+            f"or colliding key tags. This checker validates at most {MAX_DNSSEC_RRS} of each.",
+            R("rfc4034"))]
+
     # DS ↔ DNSKEY match
     matched = []
     for d in ds:
@@ -97,7 +112,9 @@ def check_dnssec(ctx: Context) -> list[CheckResult]:
     r = c.query(ctx.domain, "SOA", ip, want_dnssec=True)
     if r.response is not None:
         soa, ssig = _rrsets(r.response, dns.rdatatype.SOA, name)
-        if soa is None or ssig is None:
+        if ssig is not None and len(ssig) > MAX_DNSSEC_RRS:
+            problems.append(f"SOA has {len(ssig)} signatures – too many to validate safely")
+        elif soa is None or ssig is None:
             problems.append("SOA RRset is not signed")
         else:
             try:

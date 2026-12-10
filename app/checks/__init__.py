@@ -1,6 +1,7 @@
 """Check registry and runner."""
 from __future__ import annotations
 
+import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timezone
@@ -22,14 +23,17 @@ CATEGORIES = [
 ]
 
 CATEGORY_TIMEOUT = 40
+log = logging.getLogger("dnschecker")
 
 
 def _safe(fn, ctx) -> list[CheckResult]:
     try:
         return fn(ctx)
-    except Exception as exc:  # a broken check must never break the whole report
+    except Exception:  # a broken check must never break the whole report
+        # Details go to the server log only – exception text can expose internals.
+        log.exception("check %s failed for %s", getattr(fn, "__module__", fn), getattr(ctx, "domain", "?"))
         return [CheckResult("internal-error", "Check could not complete", INFO,
-                            f"An internal error occurred: {type(exc).__name__}: {exc}")]
+                            "This check could not be completed. Please try again later.")]
 
 
 def _summary(categories: list[Category]) -> dict:
@@ -70,6 +74,8 @@ def run_checks(domain: str, client: DNSClient | None = None) -> dict:
         done, not_done = wait(futures, timeout=CATEGORY_TIMEOUT)
         for f in done:
             futures[f].results = f.result()
+        if not_done:
+            log.warning("checks timed out for %s: %s", domain, [futures[f].key for f in not_done])
         for f in not_done:
             futures[f].results = [CheckResult("timeout", "Timed out", INFO,
                                               "These checks did not finish in time and were skipped.")]

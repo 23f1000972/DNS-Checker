@@ -5,13 +5,15 @@ import datetime as dt
 import smtplib
 import socket
 import ssl
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from ..context import Context
+from ..limits import RELAY_TEST, SMTP_DEADLINE, SMTP_TESTS
+from ..netguard import is_allowed_target
 from ..models import FAIL, INFO, PASS, WARN, CheckResult
 from ..references import refs
-from ..resolver import is_public_ip
 from .mx import get_mx, is_null_mx
 
 EHLO_NAME = "dns-checker.invalid"
@@ -40,6 +42,23 @@ class SMTPProbe:
     relay_msg: str = ""
 
 
+class _DeadlineSMTP(smtplib.SMTP):
+    """smtplib.SMTP with an overall session deadline.
+
+    Socket timeouts only bound each individual read, so a hostile server could trickle a
+    multi-line reply forever. Every reply read checks the session deadline.
+    """
+
+    def __init__(self, deadline: float):
+        super().__init__(timeout=TIMEOUT)
+        self._deadline = deadline
+
+    def getreply(self):
+        if time.monotonic() > self._deadline:
+            raise smtplib.SMTPServerDisconnected("session deadline exceeded")
+        return super().getreply()
+
+
 def _close(s: smtplib.SMTP) -> None:
     try:
         s.quit()
@@ -52,7 +71,7 @@ def _close(s: smtplib.SMTP) -> None:
 
 def _tls_session(p: SMTPProbe) -> None:
     """Connection 1: greeting, EHLO, STARTTLS and certificate verification."""
-    s = smtplib.SMTP(timeout=TIMEOUT)
+    s = _DeadlineSMTP(time.monotonic() + SMTP_DEADLINE)
     try:
         code, msg = s.connect(p.ip, 25)
         p.connected = True
@@ -89,7 +108,7 @@ def _tls_session(p: SMTPProbe) -> None:
 
 def _relay_session(p: SMTPProbe) -> None:
     """Connection 2: open-relay test. Sends MAIL FROM / RCPT TO only – never DATA."""
-    s = smtplib.SMTP(timeout=TIMEOUT)
+    s = _DeadlineSMTP(time.monotonic() + SMTP_DEADLINE)
     try:
         s.connect(p.ip, 25)
         s.ehlo(EHLO_NAME)
@@ -106,13 +125,19 @@ def _relay_session(p: SMTPProbe) -> None:
 
 def probe(host: str, ip: str) -> SMTPProbe:
     p = SMTPProbe(host, ip)
+    if not is_allowed_target(ip):  # defence in depth: never connect to internal addresses
+        p.error = "not tested: address is not publicly routable"
+        return p
     _tls_session(p)
-    if p.connected:
+    if p.connected and RELAY_TEST:
         _relay_session(p)
     return p
 
 
 def run(ctx: Context) -> list[CheckResult]:
+    if not SMTP_TESTS:
+        return [CheckResult("smtp-disabled", "SMTP server tests", INFO,
+                            "Live SMTP tests are disabled on this server by the operator.")]
     mx, _ = get_mx(ctx)
     if not mx or is_null_mx(mx):
         return [CheckResult("smtp-skip", "SMTP server tests", INFO,
@@ -121,7 +146,7 @@ def run(ctx: Context) -> list[CheckResult]:
     targets = []
     for _, host in mx[:MAX_HOSTS]:
         v4, _ = ctx.client.addresses(host)
-        v4 = [ip for ip in v4 if is_public_ip(ip)]
+        v4 = [ip for ip in v4 if is_allowed_target(ip)]
         if v4:
             targets.append((host, v4[0]))
     if not targets:
@@ -211,6 +236,9 @@ def run(ctx: Context) -> list[CheckResult]:
             "permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination').",
             refs("rfc2505", "rfc5321"),
         ))
+    elif not RELAY_TEST:
+        out.append(CheckResult("smtp-relay", "Open relay", INFO,
+                               "The open-relay test is disabled on this server by the operator."))
     elif tested:
         out.append(CheckResult(
             "smtp-relay", "Open relay", PASS,

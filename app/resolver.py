@@ -24,6 +24,8 @@ import dns.rdatatype
 import dns.resolver
 import dns.reversename
 
+from .netguard import REFUSED, is_allowed_target
+
 ROOT_SERVERS: list[tuple[str, str]] = [
     ("a.root-servers.net", "198.41.0.4"),
     ("b.root-servers.net", "170.247.170.2"),
@@ -151,6 +153,8 @@ class DNSClient:
         want_dnssec: bool = False,
         timeout: float | None = None,
     ) -> QueryResult:
+        if not is_allowed_target(server_ip):
+            return QueryResult(None, REFUSED)
         timeout = timeout or self.timeout
         q = dns.message.make_query(name, rdtype, want_dnssec=want_dnssec)
         if not recursion:
