@@ -1,0 +1,12 @@
+[project]
+name = "dns-checker"
+version = "1.0.0"
+description = "DNS and mail server health checker with actionable recommendations"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+    "ignore:.*DSA is deprecated.*",
+]

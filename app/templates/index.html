@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DNS Checker – DNS &amp; mail server health report</title>
+  <meta name="description" content="Check the health and configuration of a domain's DNS and mail servers, with recommendations and RFC references.">
+  <script>
+    // Apply the saved theme before first paint to avoid a flash of the wrong theme.
+    try {
+      const t = localStorage.getItem("theme");
+      if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+    } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="/">DNS<span>Checker</span></a>
+      <p class="tagline">DNS &amp; mail server health reports, with fixes and links to the RFCs</p>
+      <div class="theme-switch" role="group" aria-label="Colour theme">
+        <button type="button" data-theme-choice="system" aria-pressed="true" title="Follow browser/system setting">◐ System</button>
+        <button type="button" data-theme-choice="light" aria-pressed="false" title="Light theme">☀ Light</button>
+        <button type="button" data-theme-choice="dark" aria-pressed="false" title="Dark theme">☾ Dark</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <form id="check-form" class="search" autocomplete="off">
+      <label for="domain" class="visually-hidden">Domain name</label>
+      <input id="domain" name="domain" type="text" inputmode="url" spellcheck="false"
+             placeholder="example.com" value="{{ domain }}" required>
+      <button type="submit" id="submit">Check domain</button>
+    </form>
+    <p class="hint">Checks delegation, nameservers, SOA, MX, live SMTP servers, SPF, DMARC, DKIM, MTA-STS, DNSSEC, CAA and more.</p>
+
+    <div id="status" class="status" role="status" aria-live="polite" hidden></div>
+    <section id="report" hidden></section>
+  </main>
+
+  <footer class="site-footer wrap">
+    Results reflect what this server sees at the time of the test. Recommendations cite IETF RFCs and operator best practices.
+  </footer>
+  <script src="/static/app.js"></script>
+</body>
+</html>
